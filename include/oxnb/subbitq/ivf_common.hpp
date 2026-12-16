@@ -37,6 +37,7 @@ struct IVFCentroids {
         dim = d;
         nlist = std::min(num_clusters, n);
         centroids.resize(nlist * dim);
+        if (nlist == 0 || dim == 0) return;
 
         // Subsample training points uniformly
         const size_t nt = std::min(n, max_train);
@@ -121,6 +122,17 @@ struct IVFCentroids {
         out.resize(nlist);
         for (size_t c = 0; c < nlist; ++c) {
             out[c] = {l2_sqr(q, centroid(c), dim), c};
+        }
+        const size_t k = std::min(nprobe, nlist);
+        std::partial_sort(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(k), out.end());
+        out.resize(k);
+    }
+
+    // Coarse probing for Maximum Inner Product Search (returns {-dot(q, c), c})
+    void find_top_nprobe_ip(const float* q, size_t nprobe, std::vector<std::pair<float, size_t>>& out) const {
+        out.resize(nlist);
+        for (size_t c = 0; c < nlist; ++c) {
+            out[c] = {-dot_product(q, centroid(c), dim), c};
         }
         const size_t k = std::min(nprobe, nlist);
         std::partial_sort(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(k), out.end());

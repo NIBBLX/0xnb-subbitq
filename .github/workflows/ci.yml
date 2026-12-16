@@ -1,0 +1,28 @@
+name: 0xNB-SubBitQ CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python NumPy
+        run: python3 -m pip install --upgrade numpy
+
+      - name: Gate 1 — ASan + UBSan (14/14 C++20 Tests)
+        run: make asan
+
+      - name: Gate 2 — Portable Scalar Fallback (-mno-avx2)
+        run: make scalar
+
+      - name: Gate 3 — Native AVX2+FMA Release & Benchmarks
+        run: make test && make all
+
+      - name: Gate 4 — Shared Library & Python API Verification
+        run: make test-python

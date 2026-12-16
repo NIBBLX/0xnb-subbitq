@@ -1,3 +1,5 @@
+#include <fstream>
+#include <cstdio>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -26,7 +28,7 @@ static void test_bf16_roundtrip() {
             assert(rel < 0.005f);
         }
     }
-    std::cout << "[PASS 1/9] test_bf16_roundtrip\n";
+    std::cout << "[PASS 1/14] test_bf16_roundtrip\n";
 }
 
 static void test_block_fht_orthonormality() {
@@ -52,7 +54,7 @@ static void test_block_fht_orthonormality() {
         float rot_dot = dot_product(rx.data(), ry.data(), fht.padded_dim);
         assert(std::abs(orig_dot - rot_dot) / (std::sqrt(orig_norm * l2_norm_sqr(y.data(), d)) + 1e-6f) < 1e-4f);
     }
-    std::cout << "[PASS 2/9] test_block_fht_orthonormality\n";
+    std::cout << "[PASS 2/14] test_block_fht_orthonormality\n";
 }
 
 static void test_fastscan_exact_equivalence() {
@@ -85,7 +87,7 @@ static void test_fastscan_exact_equivalence() {
             assert(simd_out[v] == exact);
         }
     }
-    std::cout << "[PASS 3/9] test_fastscan_exact_equivalence\n";
+    std::cout << "[PASS 3/14] test_fastscan_exact_equivalence\n";
 }
 
 static void test_pca_orthonormality_and_energy() {
@@ -110,7 +112,7 @@ static void test_pca_orthonormality_and_energy() {
             assert(std::abs(dp - expected) < 1e-3f);
         }
     }
-    std::cout << "[PASS 4/9] test_pca_orthonormality_and_energy\n";
+    std::cout << "[PASS 4/14] test_pca_orthonormality_and_energy\n";
 }
 
 static void test_uaf_proof_owned_centroids() {
@@ -138,7 +140,7 @@ static void test_uaf_proof_owned_centroids() {
     auto r2 = rab.search(data.data(), 5, 4);
     assert(r1.size() == 5);
     assert(r2.size() == 5);
-    std::cout << "[PASS 5/9] test_uaf_proof_owned_centroids\n";
+    std::cout << "[PASS 5/14] test_uaf_proof_owned_centroids\n";
 }
 
 static void test_zero_vectors_and_edge_guards() {
@@ -166,7 +168,7 @@ static void test_zero_vectors_and_edge_guards() {
     for (const auto& r : res) {
         assert(std::isfinite(r.dist));
     }
-    std::cout << "[PASS 6/9] test_zero_vectors_and_edge_guards\n";
+    std::cout << "[PASS 6/14] test_zero_vectors_and_edge_guards\n";
 }
 
 static void test_sparse_high_uint32_ids_and_reinsert() {
@@ -204,7 +206,7 @@ static void test_sparse_high_uint32_ids_and_reinsert() {
     for (const auto& r : r3) if (r.id == huge_id) found = true;
     assert(found);
 
-    std::cout << "[PASS 7/9] test_sparse_high_uint32_ids_and_reinsert\n";
+    std::cout << "[PASS 7/14] test_sparse_high_uint32_ids_and_reinsert\n";
 }
 
 static void test_dynamic_stress_insert_erase_compact() {
@@ -246,7 +248,7 @@ static void test_dynamic_stress_insert_erase_compact() {
     for (const auto& r : res) {
         assert(!(r.id < 750 && r.id % 3 == 0));
     }
-    std::cout << "[PASS 8/9] test_dynamic_stress_insert_erase_compact\n";
+    std::cout << "[PASS 8/14] test_dynamic_stress_insert_erase_compact\n";
 }
 
 static void test_high_dim_u16_popcnt_path() {
@@ -270,7 +272,175 @@ static void test_high_dim_u16_popcnt_path() {
 
     auto res = idx.search(data.data(), 5, 4, data.data(), 20);
     assert(!res.empty() && res[0].id == 0);
-    std::cout << "[PASS 9/9] test_high_dim_u16_popcnt_path\n";
+    std::cout << "[PASS 9/14] test_high_dim_u16_popcnt_path\n";
+}
+
+
+static void test_cosine_and_inner_product_metrics() {
+    const size_t n = 400, d = 128;
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<float> data(n * d);
+    for (size_t i = 0; i < n; ++i) {
+        float scale = 1.0f + static_cast<float>(i % 7) * 0.5f;  // varying norms!
+        for (size_t j = 0; j < d; ++j) data[i * d + j] = g(rng) * scale;
+    }
+
+    // Cosine: scaled query 3.7 * x[5] must still retrieve id=5 as top-1
+    {
+        SubBitQIndex idx;
+        SubBitQConfig cfg;
+        cfg.subspace_dim = 96;
+        cfg.metric = Metric::Cosine;
+        idx.build_auto(data.data(), n, d, 8, cfg, 6, 7);
+        std::vector<float> q(d);
+        for (size_t j = 0; j < d; ++j) q[j] = data[5 * d + j] * 3.7f;
+        auto res = idx.search(q.data(), 5, 8, data.data(), 32);
+        assert(!res.empty() && res[0].id == 5);
+        assert(res[0].dist < 1e-4f);
+    }
+
+    // Inner Product (MIPS): vector with huge positive alignment must rank top-1
+    {
+        std::vector<float> ip_data = data;
+        for (size_t j = 0; j < d; ++j) ip_data[77 * d + j] = 8.0f;
+        std::vector<float> q(d, 1.0f);
+
+        SubBitQIndex idx;
+        SubBitQConfig cfg;
+        cfg.subspace_dim = 128;
+        cfg.metric = Metric::InnerProduct;
+        idx.build_auto(ip_data.data(), n, d, 8, cfg, 6, 11);
+        auto res = idx.search(q.data(), 5, 8, ip_data.data(), 32);
+        assert(!res.empty() && res[0].id == 77);
+        assert(res[0].dist < -1000.0f);  // -dot(q, x[77]) = -1024
+    }
+    std::cout << "[PASS 10/14] test_cosine_and_inner_product_metrics\n";
+}
+
+static void test_metadata_filtered_search() {
+    const size_t n = 350, d = 64;
+    std::mt19937 rng(99);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<float> data(n * d);
+    for (auto& v : data) v = g(rng);
+
+    SubBitQIndex idx;
+    SubBitQConfig cfg;
+    cfg.subspace_dim = 64;
+    idx.build_auto(data.data(), n, d, 4, cfg, 5, 3);
+
+    // Restrict strictly to IDs divisible by 10
+    auto res = idx.search_filtered(
+        data.data() + 10 * d,
+        10,
+        4,
+        [](uint32_t id) noexcept { return (id % 10u) == 0u; },
+        data.data(),
+        40
+    );
+    assert(res.size() == 10);
+    assert(res[0].id == 10);
+    for (const auto& r : res) {
+        assert((r.id % 10u) == 0u);
+    }
+    std::cout << "[PASS 11/14] test_metadata_filtered_search\n";
+}
+
+static void test_multithreaded_search_batch() {
+    const size_t n = 400, nq = 64, d = 64;
+    std::mt19937 rng(555);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<float> data(n * d);
+    std::vector<float> queries(nq * d);
+    for (auto& v : data) v = g(rng);
+    for (auto& v : queries) v = g(rng);
+
+    SubBitQIndex idx;
+    SubBitQConfig cfg;
+    cfg.subspace_dim = 64;
+    idx.build_auto(data.data(), n, d, 8, cfg, 5, 17);
+
+    auto r1 = idx.search_batch(queries.data(), nq, 10, 8, 1, data.data(), 30);
+    auto r4 = idx.search_batch(queries.data(), nq, 10, 8, 4, data.data(), 30);
+    assert(r1.size() == nq && r4.size() == nq);
+    for (size_t i = 0; i < nq; ++i) {
+        assert(r1[i].size() == r4[i].size());
+        for (size_t j = 0; j < r1[i].size(); ++j) {
+            assert(r1[i][j].id == r4[i][j].id);
+            assert(std::abs(r1[i][j].dist - r4[i][j].dist) < 1e-6f);
+        }
+    }
+    std::cout << "[PASS 12/14] test_multithreaded_search_batch\n";
+}
+
+static void test_atomic_save_load_and_crc32_tamper_detection() {
+    const size_t n = 300, d = 96;
+    std::mt19937 rng(888);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<float> data(n * d);
+    for (auto& v : data) v = g(rng);
+
+    SubBitQIndex idx;
+    SubBitQConfig cfg;
+    cfg.subspace_dim = 64;
+    cfg.metric = Metric::Cosine;
+    idx.build_auto(data.data(), n, d, 6, cfg, 5, 29);
+    idx.insert(data.data() + 3 * d, 0xCAFEBABEu);
+    idx.erase(0);
+
+    const std::string path = "/tmp/test_oxnb_v110_roundtrip.oxnb";
+    idx.save(path);
+
+    SubBitQIndex loaded;
+    loaded.load(path);
+    assert(loaded.num_vectors() == idx.num_vectors());
+    assert(loaded.num_tombstones() == idx.num_tombstones());
+    assert(loaded.metric() == Metric::Cosine);
+
+    auto before = idx.search(data.data() + 3 * d, 10, 6);
+    auto after = loaded.search(data.data() + 3 * d, 10, 6);
+    assert(before.size() == after.size());
+    for (size_t i = 0; i < before.size(); ++i) {
+        assert(before[i].id == after[i].id);
+        assert(std::abs(before[i].dist - after[i].dist) < 1e-6f);
+    }
+
+    // Flip 1 bit in file -> CRC32 must throw without corrupting `loaded`
+    {
+        std::fstream fs(path, std::ios::in | std::ios::out | std::ios::binary);
+        fs.seekg(-1, std::ios::end);
+        char b = 0;
+        fs.read(&b, 1);
+        b ^= 0x01;
+        fs.seekp(-1, std::ios::end);
+        fs.write(&b, 1);
+    }
+    bool caught = false;
+    try {
+        loaded.load(path);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    assert(caught);
+    assert(loaded.num_vectors() == idx.num_vectors());  // Strong exception safety
+    std::remove(path.c_str());
+    std::cout << "[PASS 13/14] test_atomic_save_load_and_crc32_tamper_detection\n";
+}
+
+static void test_build_auto_convenience_api() {
+    const size_t n = 256, d = 64;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<float> data(n * d);
+    for (auto& v : data) v = g(rng);
+
+    SubBitQIndex idx;
+    idx.build_auto(data.data(), n, d, 8);
+    assert(idx.is_built() && idx.dim() == d && idx.nlist() == 8 && idx.num_vectors() == n);
+    auto res = idx.search(data.data() + 17 * d, 5, 8, data.data(), 24);
+    assert(!res.empty() && res[0].id == 17);
+    std::cout << "[PASS 14/14] test_build_auto_convenience_api\n";
 }
 
 int main() {
@@ -283,6 +453,11 @@ int main() {
     test_sparse_high_uint32_ids_and_reinsert();
     test_dynamic_stress_insert_erase_compact();
     test_high_dim_u16_popcnt_path();
-    std::cout << "ALL 9/9 0xNB-SubBitQ UNIT, SECURITY & EDGE-CASE TESTS PASSED!\n";
+    test_cosine_and_inner_product_metrics();
+    test_metadata_filtered_search();
+    test_multithreaded_search_batch();
+    test_atomic_save_load_and_crc32_tamper_detection();
+    test_build_auto_convenience_api();
+    std::cout << "ALL 14/14 0xNB-SubBitQ v1.1.0 UNIT, SECURITY & PRODUCTION TESTS PASSED!\n";
     return 0;
 }

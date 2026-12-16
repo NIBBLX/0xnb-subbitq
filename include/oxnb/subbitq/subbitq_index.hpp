@@ -1,15 +1,24 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <queue>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 #include "oxnb/subbitq/ivf_common.hpp"
 #include "oxnb/subbitq/pca_basis.hpp"
@@ -17,25 +26,118 @@
 
 namespace oxnb::subbitq {
 
+enum class Metric : uint8_t {
+    L2 = 0,            // Squared Euclidean distance ||x - q||^2 (lower is better)
+    Cosine = 1,        // Cosine distance 1 - <x_hat, q_hat> (lower is better)
+    InnerProduct = 2,  // Negative inner product -<x, q> (lower is better / MIPS)
+};
+
 struct SubBitQConfig {
     size_t subspace_dim = 0;         // 0 = auto from energy_threshold; else explicit multiple of 32
     float energy_threshold = 0.93f;  // target cumulative PCA variance when subspace_dim == 0
     size_t pca_samples = 12000;
+    Metric metric = Metric::L2;
 };
 
+namespace detail {
+
+inline uint32_t crc32_ieee(const uint8_t* data, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = static_cast<uint32_t>(-(static_cast<int32_t>(crc & 1u)));
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+inline void normalize_vec(const float* src, float* dst, size_t dim) noexcept {
+    const float n2 = l2_norm_sqr(src, dim);
+    if (n2 > 1e-24f) {
+        const float inv = 1.0f / std::sqrt(n2);
+        for (size_t j = 0; j < dim; ++j) dst[j] = src[j] * inv;
+    } else {
+        std::fill_n(dst, dim, 0.0f);
+    }
+}
+
+struct ByteWriter {
+    std::vector<uint8_t> buf;
+
+    template <typename T>
+    void pod(const T& v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        buf.insert(buf.end(), p, p + sizeof(T));
+    }
+
+    template <typename T>
+    void vec(const std::vector<T>& v) {
+        const uint64_t n = static_cast<uint64_t>(v.size());
+        pod(n);
+        if (n > 0) {
+            const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+            buf.insert(buf.end(), p, p + v.size() * sizeof(T));
+        }
+    }
+};
+
+struct ByteReader {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    size_t pos = 0;
+
+    template <typename T>
+    T pod() {
+        if (pos + sizeof(T) > size) {
+            throw std::runtime_error("SubBitQIndex::load: truncated binary payload");
+        }
+        T v{};
+        std::memcpy(&v, data + pos, sizeof(T));
+        pos += sizeof(T);
+        return v;
+    }
+
+    template <typename T>
+    std::vector<T> vec(size_t max_elems = (1ULL << 30)) {
+        const uint64_t n = pod<uint64_t>();
+        if (n > max_elems) {
+            throw std::runtime_error("SubBitQIndex::load: vector length exceeds safety limit");
+        }
+        const size_t bytes = static_cast<size_t>(n) * sizeof(T);
+        if (pos + bytes > size) {
+            throw std::runtime_error("SubBitQIndex::load: truncated vector payload");
+        }
+        std::vector<T> out(static_cast<size_t>(n));
+        if (bytes > 0) {
+            std::memcpy(out.data(), data + pos, bytes);
+            pos += bytes;
+        }
+        return out;
+    }
+};
+
+}  // namespace detail
+
 // ============================================================================
-// 0xNB-SubBitQ — Spectrum-Adaptive Sub-1-Bit Vector Quantization Engine
+// 0xNB-SubBitQ v1.1.0 — Spectrum-Adaptive Sub-1-Bit Vector Quantization Engine
 // Brand: 0xNB (NIBBLX · 4 BITS) | "Own Every Bit."
 //
-// Hardened v1.0.0:
-// - Owns its IVFCentroids copy (100% UAF-proof if caller frees training centroids)
-// - Arbitrary uint32_t IDs supported safely via O(1) unordered_set tombstones
-// - Full bounds & zero-vector / empty-query guards
-// - Exact AVX2+FMA and portable scalar fallback paths
+// v1.1.0 Production Features (Zero External Dependencies, Pure C++20):
+// - Native Metric::L2, Metric::Cosine, and Metric::InnerProduct (MIPS)
+// - Zero-overhead metadata filtering via search_filtered()
+// - Multi-threaded search_batch() using Pure C++20 std::thread
+// - Crash-safe atomic save() / load() with magic header + IEEE CRC32
+// - 1-call build_auto() convenience builder
+// - UAF-proof owned centroids, arbitrary uint32_t IDs, zero-vector guards
 // ============================================================================
 class SubBitQIndex {
 public:
     using Config = SubBitQConfig;
+
+    static constexpr char kFileMagic[8] = {'0', 'X', 'N', 'B', 'S', 'B', 'Q', '1'};
+    static constexpr uint32_t kFileVersion = 1;
 
     struct List {
         size_t count = 0;
@@ -47,6 +149,40 @@ public:
         std::vector<uint8_t> popcnt_u8;        // used when code_dim <= 255 (1 byte)
         std::vector<uint16_t> popcnt_u16;      // used when code_dim > 255 (2 bytes)
     };
+
+    // 1-call convenience builder: trains IVF centroids + assigns + builds index
+    void build_auto(
+        const float* data,
+        size_t n,
+        size_t d,
+        size_t nlist,
+        Config cfg = Config{},
+        size_t kmeans_iters = 10,
+        uint64_t seed = 42
+    ) {
+        if (n == 0 || d == 0 || nlist == 0 || data == nullptr) {
+            throw std::invalid_argument("SubBitQIndex::build_auto: invalid dimensions or null data");
+        }
+        std::vector<float> norm_buf;
+        const float* train_ptr = data;
+        if (cfg.metric == Metric::Cosine) {
+            norm_buf.resize(n * d);
+            for (size_t i = 0; i < n; ++i) {
+                detail::normalize_vec(data + i * d, norm_buf.data() + i * d, d);
+            }
+            train_ptr = norm_buf.data();
+        }
+
+        IVFCentroids centroids;
+        centroids.train(train_ptr, n, d, std::min(nlist, n), kmeans_iters, 65536, seed);
+
+        std::vector<size_t> assignments(n);
+        for (size_t i = 0; i < n; ++i) {
+            assignments[i] = centroids.find_nearest(train_ptr + i * d);
+        }
+
+        build(centroids, train_ptr, n, assignments, cfg);
+    }
 
     void build(
         const IVFCentroids& centroids,
@@ -72,6 +208,17 @@ public:
         tombstones_.clear();
         built_ = false;
 
+        // For Cosine metric, ensure input vectors are unit-normalized
+        std::vector<float> cosine_norm_buf;
+        const float* src_data = data;
+        if (cfg_.metric == Metric::Cosine && n > 0) {
+            cosine_norm_buf.resize(n * dim_);
+            for (size_t i = 0; i < n; ++i) {
+                detail::normalize_vec(data + i * dim_, cosine_norm_buf.data() + i * dim_, dim_);
+            }
+            src_data = cosine_norm_buf.data();
+        }
+
         // Compute sampled residuals for PCA basis training
         const size_t ns = std::min(n, cfg.pca_samples);
         const size_t stride = std::max<size_t>(1, n / std::max<size_t>(1, ns));
@@ -82,7 +229,7 @@ public:
             if (c >= centroids_.nlist) {
                 throw std::out_of_range("SubBitQIndex::build: assignment out of range");
             }
-            const float* x = data + i * dim_;
+            const float* x = src_data + i * dim_;
             const float* cen = centroids_.centroid(c);
             for (size_t j = 0; j < dim_; ++j) {
                 sample_res.push_back(x[j] - cen[j]);
@@ -158,7 +305,7 @@ public:
 
         for (size_t i = 0; i < n; ++i) {
             const size_t c = assignments[i];
-            const float* x = data + i * dim_;
+            const float* x = src_data + i * dim_;
             const float* cen = centroids_.centroid(c);
             for (size_t j = 0; j < dim_; ++j) {
                 residual[j] = x[j] - cen[j];
@@ -225,10 +372,18 @@ public:
         if (x == nullptr) {
             throw std::invalid_argument("SubBitQIndex::insert: null vector pointer");
         }
-        const size_t c = centroids_.find_nearest(x);
+        std::vector<float> norm_x;
+        const float* vec_ptr = x;
+        if (cfg_.metric == Metric::Cosine) {
+            norm_x.resize(dim_);
+            detail::normalize_vec(x, norm_x.data(), dim_);
+            vec_ptr = norm_x.data();
+        }
+
+        const size_t c = centroids_.find_nearest(vec_ptr);
         const float* cen = centroids_.centroid(c);
         std::vector<float> residual(dim_);
-        for (size_t j = 0; j < dim_; ++j) residual[j] = x[j] - cen[j];
+        for (size_t j = 0; j < dim_; ++j) residual[j] = vec_ptr[j] - cen[j];
         const float r_full_norm2 = l2_norm_sqr(residual.data(), dim_);
 
         std::vector<float> proj(pca_.target_dim);
@@ -367,6 +522,211 @@ public:
         return removed_total;
     }
 
+    // ========================================================================
+    // Crash-Safe Atomic Persistence: save() / load() with IEEE CRC32
+    // ========================================================================
+    void save(const std::string& path) const {
+        if (!built_) {
+            throw std::logic_error("SubBitQIndex::save: index not built");
+        }
+        detail::ByteWriter w;
+        w.pod(static_cast<uint64_t>(dim_));
+        w.pod(static_cast<uint64_t>(code_dim_));
+        w.pod(static_cast<uint64_t>(num_vectors_));
+        w.pod(static_cast<uint8_t>(use_u8_popcnt_ ? 1 : 0));
+        w.pod(static_cast<uint64_t>(cfg_.subspace_dim));
+        w.pod(cfg_.energy_threshold);
+        w.pod(static_cast<uint64_t>(cfg_.pca_samples));
+        w.pod(static_cast<uint8_t>(cfg_.metric));
+
+        // Centroids
+        w.pod(static_cast<uint64_t>(centroids_.nlist));
+        w.pod(static_cast<uint64_t>(centroids_.dim));
+        w.vec(centroids_.centroids);
+
+        // PCA basis
+        w.pod(static_cast<uint64_t>(pca_.input_dim));
+        w.pod(static_cast<uint64_t>(pca_.target_dim));
+        w.pod(pca_.energy_captured);
+        w.vec(pca_.components);
+        w.vec(pca_.eigenvalues);
+
+        // BlockFHT
+        w.pod(static_cast<uint64_t>(fht_.dim));
+        w.pod(static_cast<uint64_t>(fht_.padded_dim));
+        w.vec(fht_.signs1);
+        w.vec(fht_.signs2);
+        std::vector<uint64_t> perm_u64(fht_.perm.begin(), fht_.perm.end());
+        w.vec(perm_u64);
+
+        // Rotated centroids
+        w.vec(centroid_rot_);
+
+        // Lists
+        w.pod(static_cast<uint64_t>(lists_.size()));
+        for (const auto& lst : lists_) {
+            w.pod(static_cast<uint64_t>(lst.count));
+            w.vec(lst.ids);
+            w.vec(lst.packed_codes);
+            w.vec(lst.tail_bits);
+            w.vec(lst.f_add_bf16);
+            w.vec(lst.f_rescale_bf16);
+            w.vec(lst.popcnt_u8);
+            w.vec(lst.popcnt_u16);
+        }
+
+        // Tombstones
+        std::vector<uint32_t> tombs(tombstones_.begin(), tombstones_.end());
+        std::sort(tombs.begin(), tombs.end());
+        w.vec(tombs);
+
+        const uint64_t payload_len = static_cast<uint64_t>(w.buf.size());
+        const uint32_t crc = detail::crc32_ieee(w.buf.data(), w.buf.size());
+
+        std::string tmp_path = path + ".tmp";
+#if defined(__unix__) || defined(__APPLE__)
+        tmp_path.push_back('.');
+        tmp_path += std::to_string(static_cast<long long>(::getpid()));
+#endif
+        FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+        if (!fp) {
+            throw std::runtime_error("SubBitQIndex::save: failed to open temp file for writing");
+        }
+        bool ok = true;
+        ok = ok && (std::fwrite(kFileMagic, 1, 8, fp) == 8);
+        const uint32_t ver = kFileVersion;
+        ok = ok && (std::fwrite(&ver, sizeof(ver), 1, fp) == 1);
+        ok = ok && (std::fwrite(&payload_len, sizeof(payload_len), 1, fp) == 1);
+        ok = ok && (std::fwrite(&crc, sizeof(crc), 1, fp) == 1);
+        if (payload_len > 0) {
+            ok = ok && (std::fwrite(w.buf.data(), 1, w.buf.size(), fp) == w.buf.size());
+        }
+        ok = ok && (std::fflush(fp) == 0);
+#if defined(__unix__) || defined(__APPLE__)
+        if (ok) {
+            (void)::fsync(fileno(fp));
+        }
+#endif
+        ok = (std::fclose(fp) == 0) && ok;
+        if (!ok) {
+            std::remove(tmp_path.c_str());
+            throw std::runtime_error("SubBitQIndex::save: write failed");
+        }
+        if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+            std::remove(tmp_path.c_str());
+            throw std::runtime_error("SubBitQIndex::save: atomic rename failed");
+        }
+    }
+
+    void load(const std::string& path) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            throw std::runtime_error("SubBitQIndex::load: failed to open file");
+        }
+        const std::streamoff fsize = ifs.tellg();
+        constexpr size_t kHeaderBytes = 8 + 4 + 8 + 4;
+        if (fsize < static_cast<std::streamoff>(kHeaderBytes)) {
+            throw std::runtime_error("SubBitQIndex::load: file too small");
+        }
+        ifs.seekg(0, std::ios::beg);
+
+        char magic[8];
+        uint32_t ver = 0;
+        uint64_t payload_len = 0;
+        uint32_t stored_crc = 0;
+        ifs.read(magic, 8);
+        ifs.read(reinterpret_cast<char*>(&ver), sizeof(ver));
+        ifs.read(reinterpret_cast<char*>(&payload_len), sizeof(payload_len));
+        ifs.read(reinterpret_cast<char*>(&stored_crc), sizeof(stored_crc));
+        if (!ifs || std::memcmp(magic, kFileMagic, 8) != 0) {
+            throw std::runtime_error("SubBitQIndex::load: invalid magic header");
+        }
+        if (ver != kFileVersion) {
+            throw std::runtime_error("SubBitQIndex::load: unsupported file version");
+        }
+        if (static_cast<uint64_t>(fsize) != kHeaderBytes + payload_len) {
+            throw std::runtime_error("SubBitQIndex::load: file size mismatch");
+        }
+
+        std::vector<uint8_t> payload(static_cast<size_t>(payload_len));
+        if (payload_len > 0) {
+            ifs.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload_len));
+            if (!ifs) {
+                throw std::runtime_error("SubBitQIndex::load: failed to read payload");
+            }
+        }
+        const uint32_t actual_crc = detail::crc32_ieee(payload.data(), payload.size());
+        if (actual_crc != stored_crc) {
+            throw std::runtime_error("SubBitQIndex::load: CRC32 checksum mismatch (corrupted file)");
+        }
+
+        SubBitQIndex tmp;
+        detail::ByteReader r{payload.data(), payload.size(), 0};
+        tmp.dim_ = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.code_dim_ = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.num_vectors_ = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.use_u8_popcnt_ = (r.pod<uint8_t>() != 0);
+        tmp.cfg_.subspace_dim = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.cfg_.energy_threshold = r.pod<float>();
+        tmp.cfg_.pca_samples = static_cast<size_t>(r.pod<uint64_t>());
+        const uint8_t m_raw = r.pod<uint8_t>();
+        if (m_raw > 2) {
+            throw std::runtime_error("SubBitQIndex::load: invalid metric enum");
+        }
+        tmp.cfg_.metric = static_cast<Metric>(m_raw);
+
+        if (tmp.dim_ == 0 || tmp.code_dim_ == 0 || tmp.code_dim_ > 4096 || (tmp.code_dim_ % 32) != 0) {
+            throw std::runtime_error("SubBitQIndex::load: invalid dimensions");
+        }
+
+        tmp.centroids_.nlist = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.centroids_.dim = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.centroids_.centroids = r.vec<float>();
+
+        tmp.pca_.input_dim = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.pca_.target_dim = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.pca_.energy_captured = r.pod<float>();
+        tmp.pca_.components = r.vec<float>();
+        tmp.pca_.eigenvalues = r.vec<float>();
+
+        tmp.fht_.dim = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.fht_.padded_dim = static_cast<size_t>(r.pod<uint64_t>());
+        tmp.fht_.signs1 = r.vec<float>();
+        tmp.fht_.signs2 = r.vec<float>();
+        auto perm_u64 = r.vec<uint64_t>();
+        tmp.fht_.perm.assign(perm_u64.begin(), perm_u64.end());
+
+        tmp.centroid_rot_ = r.vec<float>();
+
+        const size_t nlists = static_cast<size_t>(r.pod<uint64_t>());
+        if (nlists != tmp.centroids_.nlist) {
+            throw std::runtime_error("SubBitQIndex::load: list count mismatch");
+        }
+        tmp.lists_.resize(nlists);
+        for (size_t c = 0; c < nlists; ++c) {
+            auto& lst = tmp.lists_[c];
+            lst.count = static_cast<size_t>(r.pod<uint64_t>());
+            lst.ids = r.vec<uint32_t>();
+            lst.packed_codes = r.vec<uint8_t>();
+            lst.tail_bits = r.vec<uint8_t>();
+            lst.f_add_bf16 = r.vec<uint16_t>();
+            lst.f_rescale_bf16 = r.vec<uint16_t>();
+            lst.popcnt_u8 = r.vec<uint8_t>();
+            lst.popcnt_u16 = r.vec<uint16_t>();
+        }
+
+        auto tombs = r.vec<uint32_t>();
+        tmp.tombstones_.insert(tombs.begin(), tombs.end());
+        if (r.pos != r.size) {
+            throw std::runtime_error("SubBitQIndex::load: trailing bytes in payload");
+        }
+        tmp.built_ = true;
+        *this = std::move(tmp);
+    }
+
+    // ========================================================================
+    // Accessors
+    // ========================================================================
     size_t code_and_metadata_bytes() const noexcept {
         size_t total = pca_.components.size() * sizeof(float) + centroid_rot_.size() * sizeof(float);
         for (const auto& lst : lists_) {
@@ -379,11 +739,19 @@ public:
         return total;
     }
 
+    size_t dim() const noexcept { return dim_; }
+    size_t nlist() const noexcept { return centroids_.nlist; }
     size_t code_dim() const noexcept { return code_dim_; }
     size_t subspace_dim() const noexcept { return pca_.target_dim; }
     float energy_captured() const noexcept { return pca_.energy_captured; }
     size_t num_vectors() const noexcept { return num_vectors_; }
+    size_t num_tombstones() const noexcept { return tombstones_.size(); }
+    Metric metric() const noexcept { return cfg_.metric; }
+    bool is_built() const noexcept { return built_; }
 
+    // ========================================================================
+    // Search: Unfiltered, Metadata-Filtered, and Multi-Threaded Batch
+    // ========================================================================
     std::vector<SearchResult> search(
         const float* query,
         size_t k,
@@ -391,23 +759,117 @@ public:
         const float* raw_data = nullptr,
         size_t rerank_k = 0
     ) const {
+        auto allow_all = [](uint32_t) noexcept -> bool { return true; };
+        return search_impl<false>(query, k, nprobe, allow_all, raw_data, rerank_k);
+    }
+
+    template <typename FilterFn>
+    std::vector<SearchResult> search_filtered(
+        const float* query,
+        size_t k,
+        size_t nprobe,
+        FilterFn&& predicate,
+        const float* raw_data = nullptr,
+        size_t rerank_k = 0
+    ) const {
+        return search_impl<true>(query, k, nprobe, predicate, raw_data, rerank_k);
+    }
+
+    std::vector<std::vector<SearchResult>> search_batch(
+        const float* queries,
+        size_t nq,
+        size_t k,
+        size_t nprobe,
+        size_t num_threads = 0,
+        const float* raw_data = nullptr,
+        size_t rerank_k = 0
+    ) const {
+        std::vector<std::vector<SearchResult>> out(nq);
+        if (!built_ || queries == nullptr || nq == 0 || k == 0 || nprobe == 0 || num_vectors_ == 0) {
+            return out;
+        }
+        size_t threads = num_threads;
+        if (threads == 0) {
+            threads = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+        }
+        threads = std::min(threads, nq);
+        if (threads <= 1) {
+            for (size_t i = 0; i < nq; ++i) {
+                out[i] = search(queries + i * dim_, k, nprobe, raw_data, rerank_k);
+            }
+            return out;
+        }
+
+        std::atomic<size_t> next_q{0};
+        constexpr size_t kChunk = 16;
+        std::vector<std::thread> workers;
+        workers.reserve(threads);
+        for (size_t t = 0; t < threads; ++t) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    const size_t start = next_q.fetch_add(kChunk, std::memory_order_relaxed);
+                    if (start >= nq) break;
+                    const size_t end = std::min(nq, start + kChunk);
+                    for (size_t i = start; i < end; ++i) {
+                        out[i] = search(queries + i * dim_, k, nprobe, raw_data, rerank_k);
+                    }
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        return out;
+    }
+
+private:
+    template <bool HasFilter, typename FilterFn>
+    std::vector<SearchResult> search_impl(
+        const float* query,
+        size_t k,
+        size_t nprobe,
+        FilterFn&& predicate,
+        const float* raw_data,
+        size_t rerank_k
+    ) const {
         if (!built_ || query == nullptr || k == 0 || nprobe == 0 || num_vectors_ == 0) {
             return {};
         }
         const size_t shortlist = (raw_data != nullptr && rerank_k > k) ? rerank_k : k;
 
+        std::vector<float> norm_q;
+        const float* q_ptr = query;
+        if (cfg_.metric == Metric::Cosine) {
+            norm_q.resize(dim_);
+            detail::normalize_vec(query, norm_q.data(), dim_);
+            q_ptr = norm_q.data();
+        }
+
+        const bool is_ip = (cfg_.metric == Metric::InnerProduct);
         std::vector<std::pair<float, size_t>> probes;
-        centroids_.find_top_nprobe(query, nprobe, probes);
+        if (is_ip) {
+            centroids_.find_top_nprobe_ip(q_ptr, nprobe, probes);
+        } else {
+            centroids_.find_top_nprobe(q_ptr, nprobe, probes);
+        }
 
         std::vector<float> q_proj(pca_.target_dim);
         std::vector<float> q_base_rot(code_dim_);
         std::vector<float> scratch(code_dim_);
-        pca_.project(query, q_proj.data());
+        pca_.project(q_ptr, q_proj.data());
         fht_.transform(q_proj.data(), q_base_rot.data(), scratch);
 
         std::vector<float> q_rot(code_dim_);
         std::vector<uint8_t> q_u4(code_dim_);
         std::vector<uint8_t> lut((code_dim_ / 4) * 16);
+
+        float ip_c_delta = 0.0f, ip_c_vmin = 0.0f, ip_q_sum = 0.0f;
+        if (is_ip) {
+            float v_min = 0.0f, delta = 0.0f, q_sum = 0.0f;
+            quantize_query_u4(q_base_rot.data(), code_dim_, q_u4.data(), v_min, delta, q_sum);
+            build_fastscan_lut(q_u4.data(), code_dim_, lut.data());
+            ip_c_delta = 2.0f * delta;
+            ip_c_vmin = 2.0f * v_min;
+            ip_q_sum = q_sum;
+        }
 
         auto cmp = [](const SearchResult& a, const SearchResult& b) { return a.dist < b.dist; };
         std::priority_queue<SearchResult, std::vector<SearchResult>, decltype(cmp)> heap(cmp);
@@ -417,21 +879,28 @@ public:
         alignas(32) uint16_t ips[32];
         const bool check_tombstones = !tombstones_.empty();
 
-        for (const auto& [q_norm2, c] : probes) {
+        for (const auto& [probe_val, c] : probes) {
             const auto& lst = lists_[c];
             if (lst.count == 0) continue;
 
-            const float* c_rot = centroid_rot_.data() + c * code_dim_;
-            for (size_t j = 0; j < code_dim_; ++j) {
-                q_rot[j] = q_base_rot[j] - c_rot[j];
+            float c_delta = ip_c_delta;
+            float c_vmin = ip_c_vmin;
+            float q_sum = ip_q_sum;
+            // For L2/Cosine: q_norm2 = ||q - c||^2. For IP: q_norm2 = -2 * <c, q> (since probe_val = -<c, q>).
+            const float q_norm2 = is_ip ? (2.0f * probe_val) : probe_val;
+
+            if (!is_ip) {
+                const float* c_rot = centroid_rot_.data() + c * code_dim_;
+                for (size_t j = 0; j < code_dim_; ++j) {
+                    q_rot[j] = q_base_rot[j] - c_rot[j];
+                }
+                float v_min = 0.0f, delta = 0.0f;
+                quantize_query_u4(q_rot.data(), code_dim_, q_u4.data(), v_min, delta, q_sum);
+                build_fastscan_lut(q_u4.data(), code_dim_, lut.data());
+                c_delta = 2.0f * delta;
+                c_vmin = 2.0f * v_min;
             }
 
-            float v_min = 0.0f, delta = 0.0f, q_sum = 0.0f;
-            quantize_query_u4(q_rot.data(), code_dim_, q_u4.data(), v_min, delta, q_sum);
-            build_fastscan_lut(q_u4.data(), code_dim_, lut.data());
-
-            const float c_delta = 2.0f * delta;
-            const float c_vmin = 2.0f * v_min;
             const size_t full_blocks = lst.count / 32;
 
             for (size_t blk = 0; blk < full_blocks; ++blk) {
@@ -458,9 +927,11 @@ public:
                               _mm_loadl_epi64(reinterpret_cast<const __m128i*>(lst.popcnt_u8.data() + idx))))
                         : _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(
                               _mm_loadu_si128(reinterpret_cast<const __m128i*>(lst.popcnt_u16.data() + idx))));
-                    __m256 v_add = _mm256_castsi256_ps(_mm256_slli_epi32(
-                        _mm256_cvtepu16_epi32(_mm_loadu_si128(
-                            reinterpret_cast<const __m128i*>(lst.f_add_bf16.data() + idx))), 16));
+                    __m256 v_add = is_ip
+                        ? _mm256_setzero_ps()
+                        : _mm256_castsi256_ps(_mm256_slli_epi32(
+                              _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                                  reinterpret_cast<const __m128i*>(lst.f_add_bf16.data() + idx))), 16));
                     __m256 v_res = _mm256_castsi256_ps(_mm256_slli_epi32(
                         _mm256_cvtepu16_epi32(_mm_loadu_si128(
                             reinterpret_cast<const __m128i*>(lst.f_rescale_bf16.data() + idx))), 16));
@@ -482,6 +953,9 @@ public:
                             const size_t hit_idx = idx + static_cast<size_t>(bit);
                             const uint32_t id = lst.ids[hit_idx];
                             if (check_tombstones && tombstones_.count(id) != 0) continue;
+                            if constexpr (HasFilter) {
+                                if (!predicate(id)) continue;
+                            }
                             if (d_arr[bit] < thresh) {
                                 heap.push(SearchResult{id, d_arr[bit]});
                                 if (heap.size() > shortlist) {
@@ -498,11 +972,14 @@ public:
                     const size_t idx = base + v;
                     const uint32_t id = lst.ids[idx];
                     if (check_tombstones && tombstones_.count(id) != 0) continue;
+                    if constexpr (HasFilter) {
+                        if (!predicate(id)) continue;
+                    }
                     const float pc = use_u8_popcnt_
                                          ? static_cast<float>(lst.popcnt_u8[idx])
                                          : static_cast<float>(lst.popcnt_u16[idx]);
                     const float ip_est = c_delta * static_cast<float>(ips[v]) + c_vmin * pc - q_sum;
-                    const float f_add = bf16_to_float(lst.f_add_bf16[idx]);
+                    const float f_add = is_ip ? 0.0f : bf16_to_float(lst.f_add_bf16[idx]);
                     const float f_rescale = bf16_to_float(lst.f_rescale_bf16[idx]);
                     const float est_dist = (f_add + q_norm2) - f_rescale * ip_est;
                     if (est_dist < thresh) {
@@ -522,6 +999,9 @@ public:
                 const size_t idx = tail_base + t;
                 const uint32_t id = lst.ids[idx];
                 if (check_tombstones && tombstones_.count(id) != 0) continue;
+                if constexpr (HasFilter) {
+                    if (!predicate(id)) continue;
+                }
                 const uint8_t* bits = lst.tail_bits.data() + t * bytes_per_vec;
                 uint32_t ip_u = 0;
                 for (size_t b = 0; b < bytes_per_vec; ++b) {
@@ -533,7 +1013,7 @@ public:
                                      ? static_cast<float>(lst.popcnt_u8[idx])
                                      : static_cast<float>(lst.popcnt_u16[idx]);
                 const float ip_est = c_delta * static_cast<float>(ip_u) + c_vmin * pc - q_sum;
-                const float f_add = bf16_to_float(lst.f_add_bf16[idx]);
+                const float f_add = is_ip ? 0.0f : bf16_to_float(lst.f_add_bf16[idx]);
                 const float f_rescale = bf16_to_float(lst.f_rescale_bf16[idx]);
                 const float est_dist = (f_add + q_norm2) - f_rescale * ip_est;
                 if (est_dist < thresh) {
@@ -554,8 +1034,26 @@ public:
         }
 
         if (raw_data != nullptr && rerank_k > 0) {
+            if (cfg_.metric == Metric::L2) {
+                for (auto& r : results) {
+                    r.dist = l2_sqr(q_ptr, raw_data + static_cast<size_t>(r.id) * dim_, dim_);
+                }
+            } else if (cfg_.metric == Metric::Cosine) {
+                for (auto& r : results) {
+                    const float* rx = raw_data + static_cast<size_t>(r.id) * dim_;
+                    const float n2 = l2_norm_sqr(rx, dim_);
+                    const float cos_sim = (n2 > 1e-24f) ? (dot_product(q_ptr, rx, dim_) / std::sqrt(n2)) : 0.0f;
+                    r.dist = 1.0f - cos_sim;
+                }
+            } else {  // Metric::InnerProduct
+                for (auto& r : results) {
+                    r.dist = -dot_product(q_ptr, raw_data + static_cast<size_t>(r.id) * dim_, dim_);
+                }
+            }
+        } else if (cfg_.metric == Metric::Cosine || cfg_.metric == Metric::InnerProduct) {
+            // Scale by 0.5: Cosine d_cos = 0.5*||x_hat - q_hat||^2; IP -<x,q> = 0.5*(-2<x,q>)
             for (auto& r : results) {
-                r.dist = l2_sqr(query, raw_data + static_cast<size_t>(r.id) * dim_, dim_);
+                r.dist *= 0.5f;
             }
         }
 
@@ -566,7 +1064,6 @@ public:
         return results;
     }
 
-private:
     bool built_ = false;
     IVFCentroids centroids_;
     size_t dim_ = 0;

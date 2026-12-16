@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "0xNB-SubBitQ: Sub-1-Bit Vector Quantization & Zero-Rebuild Dynamic ANN Engine in Pure C++20"
+message: "If you use 0xNB-SubBitQ in research or production, please cite this repository."
+type: software
+authors:
+  - family-names: "Patra"
+    given-names: "Akash"
+    orcid: "https://orcid.org/0009-0002-6774-7734"
+    affiliation: "0xNB (NIBBLX · 4 BITS)"
+version: "1.1.0"
+date-released: "2026-12-16"
+license: "Apache-2.0"
+repository-code: "https://github.com/NIBBLX/0xnb-subbitq"
+keywords:
+  - vector-search
+  - approximate-nearest-neighbor
+  - quantization
+  - rabitq
+  - avx2
+  - simd
+  - cpp20
+  - 0xnb
+  - nibblx

@@ -1,0 +1,11 @@
+build/
+*.o
+*.so
+*.dylib
+*.dll
+*.oxnb
+*.oxnb.tmp*
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
