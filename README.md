@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/0xnb_logo.png" alt="0xNB — NIBBLX 4 BITS" width="360"/>
+  <img src="assets/0xnb_logo.png?v=2" alt="0xNB — NIBBLX 4 BITS" width="360"/>
 </p>
 
 # 0xNB-SubBitQ
