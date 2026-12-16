@@ -56,7 +56,10 @@ def main():
             continue
         if not os.path.exists(h5_path):
             print(f"[GET] Downloading {url} ...")
-            urllib.request.urlretrieve(url, h5_path)
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req) as resp, open(h5_path, "wb") as out_f:
+                while chunk := resp.read(1024 * 1024):
+                    out_f.write(chunk)
         print(f"[UNPACK] Converting {h5_path} -> .fvecs/.ivecs ...")
         with h5py.File(h5_path, "r") as f:
             write_fvecs(os.path.join(out_dir, f"{prefix}_base.fvecs"), f["train"][:])
