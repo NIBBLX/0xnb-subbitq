@@ -1,5 +1,7 @@
 <p align="center">
-  <img src="assets/0xnb_logo.png?v=2" alt="0xNB — NIBBLX 4 BITS" width="360"/>
+  <img src="assets/nibblx_banner.png" alt="NIBBLX — OWN EVERY BIT." height="76"/>
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/0xnb_logo.png?v=2" alt="0xNB — NIBBLX 4 BITS" height="72"/>
 </p>
 
 # 0xNB-SubBitQ
